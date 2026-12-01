@@ -1,0 +1,5 @@
+fastapi>=0.110,<1
+httpx>=0.27,<1
+python-dotenv>=1,<2
+python-telegram-bot[socks]>=21,<23
+uvicorn[standard]>=0.29,<1

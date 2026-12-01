@@ -1,0 +1,158 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+
+from bot import TelegramMedia, split_text, telegram_media
+from config import Settings
+from max_api import MAX_API_BASE, MaxAPI
+from store import Endpoint, PairStore
+
+
+class MaxMediaAPITests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.api = MaxAPI("test-token")
+        await self.api.close()
+
+    async def asyncTearDown(self) -> None:
+        await self.api.close()
+
+    async def test_upload_uses_max_token_only_for_upload_ticket_request(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path == "/uploads":
+                return httpx.Response(
+                    200,
+                    json={"url": "https://iu.oneme.ru/upload", "token": "media-token"},
+                    request=request,
+                )
+            return httpx.Response(200, request=request)
+
+        transport = httpx.MockTransport(responder)
+        self.api.client = httpx.AsyncClient(
+            base_url=MAX_API_BASE,
+            headers={"Authorization": "test-token"},
+            transport=transport,
+        )
+        self.api.media_client = httpx.AsyncClient(transport=transport)
+
+        token = await self.api.upload_media("image", "photo.jpg", b"image-data", "image/jpeg")
+
+        self.assertEqual(token, "media-token")
+        self.assertEqual(requests[0].headers["Authorization"], "test-token")
+        self.assertNotIn("Authorization", requests[1].headers)
+        self.assertIn(b'name="data"', requests[1].content)
+
+
+class PairStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.store = PairStore(str(Path(self.temp_dir.name) / "test.sqlite3"))
+        self.store.initialize()
+
+    def tearDown(self) -> None:
+        self.store.connection.close()
+        self.temp_dir.cleanup()
+
+    def test_one_time_token_connects_endpoints_in_both_directions(self) -> None:
+        max_chat = Endpoint("max", 101, "chat")
+        telegram_chat = Endpoint("telegram", -202)
+        token = self.store.create_token(max_chat)
+
+        self.assertEqual(self.store.connect(token, telegram_chat), max_chat)
+        self.assertEqual(self.store.peer_for(max_chat), telegram_chat)
+        self.assertEqual(self.store.peer_for(telegram_chat), max_chat)
+        self.assertIsNone(self.store.connect(token, Endpoint("telegram", -303)))
+
+    def test_token_cannot_connect_two_chats_on_same_platform(self) -> None:
+        token = self.store.create_token(Endpoint("telegram", -101))
+
+        self.assertIsNone(self.store.connect(token, Endpoint("telegram", -202)))
+        self.assertIsNone(self.store.peer_for(Endpoint("telegram", -101)))
+
+    def test_disconnect_removes_pairing(self) -> None:
+        max_chat = Endpoint("max", 101, "chat")
+        telegram_chat = Endpoint("telegram", -202)
+        token = self.store.create_token(max_chat)
+        self.store.connect(token, telegram_chat)
+
+        self.assertTrue(self.store.disconnect(telegram_chat))
+        self.assertIsNone(self.store.peer_for(max_chat))
+        self.assertFalse(self.store.disconnect(telegram_chat))
+
+
+class SplitTextTests(unittest.TestCase):
+    def test_split_respects_limit_and_preserves_every_character(self) -> None:
+        text = ("строка с пробелами\n" * 300) + ("x" * 5000)
+        chunks = split_text(text, limit=120)
+
+        self.assertTrue(all(len(chunk) <= 120 for chunk in chunks))
+        self.assertEqual("".join(chunks), text)
+
+
+class MediaAndConfigTests(unittest.TestCase):
+    def test_telegram_document_name_is_sanitized_and_mapped_to_max_file(self) -> None:
+        message = SimpleNamespace(
+            photo=(),
+            video=None,
+            animation=None,
+            audio=None,
+            voice=None,
+            video_note=None,
+            document=SimpleNamespace(
+                file_id="tg-file-id",
+                file_name="../../report.pdf",
+                mime_type="application/pdf",
+            ),
+            sticker=None,
+        )
+
+        self.assertEqual(
+            telegram_media(message),
+            TelegramMedia(
+                file_id="tg-file-id",
+                filename="report.pdf",
+                max_type="file",
+                mime_type="application/pdf",
+            ),
+        )
+
+    def test_proxy_is_optional_and_accepts_socks5_url(self) -> None:
+        environment = {
+            "TELEGRAM_BOT_TOKEN": "telegram",
+            "MAX_BOT_TOKEN": "max",
+            "MAX_WEBHOOK_URL": "https://relay.example/max/webhook",
+            "MAX_WEBHOOK_SECRET": "valid_secret",
+            "TELEGRAM_ADMIN_IDS": "1",
+            "MAX_ADMIN_IDS": "2",
+            "TELEGRAM_PROXY_URL": "socks5://proxy.example:1080",
+        }
+        with patch.dict("os.environ", environment, clear=True):
+            settings = Settings.from_env()
+
+        self.assertEqual(settings.telegram_proxy_url, "socks5://proxy.example:1080")
+
+    def test_max_media_url_accepts_official_storage_and_rejects_private_hosts(self) -> None:
+        MaxAPI._validate_media_url("https://iu.oneme.ru/uploadImage?sig=example")
+        with self.assertRaises(ValueError):
+            MaxAPI._validate_media_url("https://127.0.0.1/internal")
+
+    def test_video_details_selects_a_direct_mp4_url(self) -> None:
+        self.assertEqual(
+            MaxAPI.video_url_from_details({
+                "urls": {
+                    "mp4_1080": "https://cdn.oneme.ru/1080.mp4",
+                    "mp4_480": "https://cdn.oneme.ru/480.mp4",
+                }
+            }),
+            "https://cdn.oneme.ru/480.mp4",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
