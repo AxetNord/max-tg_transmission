@@ -106,10 +106,14 @@ class MaxMediaAPITests(unittest.IsolatedAsyncioTestCase):
             if request.url.path == "/uploads":
                 return httpx.Response(
                     200,
-                    json={"url": "https://iu.oneme.ru/upload", "token": "media-token"},
+                    json={"url": "https://iu.oneme.ru/upload"},
                     request=request,
                 )
-            return httpx.Response(200, request=request)
+            return httpx.Response(
+                200,
+                json={"photos": {"photoIds": {"token": "media-token"}}},
+                request=request,
+            )
 
         transport = httpx.MockTransport(responder)
         self.api.client = httpx.AsyncClient(
@@ -125,6 +129,28 @@ class MaxMediaAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].headers["Authorization"], "test-token")
         self.assertNotIn("Authorization", requests[1].headers)
         self.assertIn(b'name="data"', requests[1].content)
+
+    async def test_upload_uses_token_from_ticket_when_available(self) -> None:
+        def responder(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/uploads":
+                return httpx.Response(
+                    200,
+                    json={"url": "https://iu.oneme.ru/upload", "token": "ticket-token"},
+                    request=request,
+                )
+            return httpx.Response(200, request=request)
+
+        transport = httpx.MockTransport(responder)
+        self.api.client = httpx.AsyncClient(
+            base_url=MAX_API_BASE,
+            headers={"Authorization": "test-token"},
+            transport=transport,
+        )
+        self.api.media_client = httpx.AsyncClient(transport=transport)
+
+        token = await self.api.upload_media("audio", "voice.ogg", b"audio-data", "audio/ogg")
+
+        self.assertEqual(token, "ticket-token")
 
 
 class PairStoreTests(unittest.TestCase):

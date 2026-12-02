@@ -81,11 +81,12 @@ class MaxAPI:
         response.raise_for_status()
         result = response.json()
         upload_url = result.get("url")
-        token = result.get("token")
-        if not isinstance(upload_url, str) or not isinstance(token, str):
-            raise RuntimeError("MAX upload API returned no upload URL or media token")
+        token = self._find_media_token(result)
+        if not isinstance(upload_url, str) or not upload_url:
+            raise RuntimeError("MAX upload API returned no upload URL")
         self._validate_media_url(upload_url)
         current_url = upload_url
+        upload_response: httpx.Response | None = None
         for redirect_count in range(6):
             uploaded = await self.media_client.post(
                 current_url,
@@ -94,13 +95,40 @@ class MaxAPI:
             )
             if not uploaded.is_redirect:
                 uploaded.raise_for_status()
+                upload_response = uploaded
                 break
             location = uploaded.headers.get("location")
             if not location or redirect_count == 5:
                 raise RuntimeError("MAX media upload returned an invalid redirect")
             current_url = urljoin(current_url, location)
             self._validate_media_url(current_url)
+        if token is None:
+            if upload_response is None:
+                raise RuntimeError("MAX media upload did not return a response")
+            try:
+                token = self._find_media_token(upload_response.json())
+            except ValueError as exc:
+                raise RuntimeError("MAX media upload returned no JSON media token") from exc
+            if token is None:
+                raise RuntimeError("MAX media upload response contained no media token")
         return token
+
+    @staticmethod
+    def _find_media_token(value: object) -> str | None:
+        if isinstance(value, dict):
+            token = value.get("token")
+            if isinstance(token, str) and token:
+                return token
+            for child in value.values():
+                found = MaxAPI._find_media_token(child)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = MaxAPI._find_media_token(child)
+                if found:
+                    return found
+        return None
 
     async def get_message(self, message_id: str) -> dict[str, object]:
         response = await self.client.get(f"/messages/{quote(message_id, safe='')}")
