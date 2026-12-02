@@ -1,5 +1,7 @@
 import hmac
 import logging
+import re
+import traceback
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
@@ -17,6 +19,32 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
+
+class TelegramTokenRedactionFilter(logging.Filter):
+    _token_pattern = re.compile(r"\bbot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
+
+    @classmethod
+    def _redact(cls, value: str) -> str:
+        return cls._token_pattern.sub("bot[REDACTED]", value)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = self._redact(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = self._redact(
+                "".join(traceback.format_exception(*record.exc_info))
+            )
+        elif record.exc_text:
+            record.exc_text = self._redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self._redact(record.stack_info)
+        return True
+
+
+for handler in logging.getLogger().handlers:
+    handler.addFilter(TelegramTokenRedactionFilter())
+
 logger = logging.getLogger(__name__)
 load_dotenv()
 
@@ -32,6 +60,7 @@ async def lifespan(app: FastAPI):
         telegram_builder = telegram_builder.request(
             HTTPXRequest(
                 proxy=settings.telegram_proxy_url,
+                connect_timeout=15,
                 read_timeout=60,
                 write_timeout=60,
                 media_write_timeout=120,
@@ -40,6 +69,7 @@ async def lifespan(app: FastAPI):
         telegram_builder = telegram_builder.get_updates_request(
             HTTPXRequest(
                 proxy=settings.telegram_proxy_url,
+                connect_timeout=15,
                 read_timeout=40,
                 write_timeout=60,
             )
