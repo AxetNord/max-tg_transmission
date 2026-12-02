@@ -215,12 +215,13 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "message": {
                 "sender": {"user_id": 101, "first_name": "Alex"},
                 "recipient": {"chat_type": "group", "chat_id": 101},
-                "body": {
-                    "mid": "forwarded-1",
-                    "attachments": [{
-                        "type": "forward",
-                        "payload": {"message": {"body": {"text": "Текст оригинала"}}},
-                    }],
+                "body": None,
+                "link": {
+                    "type": "forward",
+                    "message": {
+                        "mid": "source-1",
+                        "text": "Текст оригинала",
+                    },
                 },
             },
         })
@@ -228,6 +229,50 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
         relay._send_to_telegram.assert_awaited_once_with(
             telegram_endpoint,
             "[MAX: Alex]\nТекст оригинала",
+        )
+
+    async def test_forwarded_photo_is_downloaded_from_original_message(self) -> None:
+        telegram_endpoint = Endpoint("telegram", -202)
+        store = SimpleNamespace(
+            peer_for=lambda _endpoint: telegram_endpoint,
+            was_delivered=lambda *_args: False,
+            mark_delivered=lambda *_args: None,
+        )
+        image = {
+            "type": "image",
+            "payload": {"url": "https://cdn.oneme.ru/photo.jpg"},
+        }
+        max_api = SimpleNamespace(
+            get_message=AsyncMock(return_value={"body": {"attachments": [image]}}),
+            download_media=AsyncMock(return_value=(b"photo-data", "image/jpeg")),
+        )
+        relay = Relay(store, max_api, frozenset(), frozenset())
+        relay._send_max_file_to_telegram = AsyncMock()
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "message": {
+                "sender": {"user_id": 101, "first_name": "Alex"},
+                "recipient": {"chat_type": "group", "chat_id": 101},
+                "body": None,
+                "link": {
+                    "type": "forward",
+                    "message": {
+                        "mid": "source-photo",
+                        "attachments": [image],
+                    },
+                },
+            },
+        })
+
+        max_api.get_message.assert_awaited_once_with("source-photo")
+        relay._send_max_file_to_telegram.assert_awaited_once_with(
+            telegram_endpoint,
+            "image",
+            "image.jpg",
+            "image/jpeg",
+            b"photo-data",
+            "[MAX: Alex]",
         )
 
 

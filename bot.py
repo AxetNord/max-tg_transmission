@@ -264,9 +264,15 @@ class Relay:
         message_id = str(body.get("mid", ""))
         if message_id and self.store.was_delivered("max", message_id):
             return
-        text = _max_message_text(body)
+        message_link = message.get("link") or {}
+        is_forwarded = isinstance(message_link, dict) and message_link.get("type") == "forward"
+        forwarded_body = message_link.get("message") if is_forwarded else None
+        content_body = forwarded_body if isinstance(forwarded_body, dict) else body
+        text = _max_message_text(content_body) or _max_message_text(body)
         command = text.strip().split(maxsplit=1)
         command_name = command[0].split("@", maxsplit=1)[0].lower() if command else ""
+        if is_forwarded:
+            command_name = ""
         if command_name == "/id":
             await self._send_to_max(endpoint, f"Ваш MAX ID: {sender.get('user_id', 'неизвестен')}")
             if message_id:
@@ -284,13 +290,14 @@ class Relay:
             part for part in (sender.get("first_name"), sender.get("last_name")) if part
         ) or "Пользователь MAX"
         relay_text = f"[MAX: {sender_name}]\n{text}".rstrip()
-        attachments = body.get("attachments") or []
+        attachments = content_body.get("attachments") or body.get("attachments") or []
         media_attachments = [
             item for item in attachments
             if isinstance(item, dict) and item.get("type") in {"image", "video", "audio", "file"}
         ]
-        if media_attachments and message_id:
-            refreshed = await self.max_api.get_message(message_id)
+        attachment_message_id = str(content_body.get("mid") or message_id)
+        if media_attachments and attachment_message_id:
+            refreshed = await self.max_api.get_message(attachment_message_id)
             refreshed_body = refreshed.get("body") or refreshed
             refreshed_attachments = refreshed_body.get("attachments") or []
             if len(refreshed_attachments) == len(attachments):
