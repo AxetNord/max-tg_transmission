@@ -3,11 +3,11 @@ import mimetypes
 import os
 import re
 from dataclasses import dataclass
-from io import BytesIO
 from typing import Any
 
-from telegram import InputFile, Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from aiogram import Bot, Dispatcher
+from aiogram.filters import Command
+from aiogram.types import BufferedInputFile, Message
 
 from max_api import MaxAPI
 from store import Endpoint, PairStore
@@ -87,102 +87,97 @@ class Relay:
         self.telegram_admin_ids = telegram_admin_ids
         self.max_admin_ids = max_admin_ids
 
-    def install_telegram_handlers(self, application: Application) -> None:
-        application.add_handler(CommandHandler("start", self.telegram_help))
-        application.add_handler(CommandHandler("help", self.telegram_help))
-        application.add_handler(CommandHandler("id", self.telegram_id))
-        application.add_handler(CommandHandler("pair", self.telegram_pair))
-        application.add_handler(CommandHandler("connect", self.telegram_connect))
-        application.add_handler(CommandHandler("status", self.telegram_status))
-        application.add_handler(CommandHandler("disconnect", self.telegram_disconnect))
-        application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, self.telegram_message))
+    def install_telegram_handlers(self, dispatcher: Dispatcher) -> None:
+        dispatcher.message.register(self.telegram_help, Command("start", "help"))
+        dispatcher.message.register(self.telegram_id, Command("id"))
+        dispatcher.message.register(self.telegram_pair, Command("pair"))
+        dispatcher.message.register(self.telegram_connect, Command("connect"))
+        dispatcher.message.register(self.telegram_status, Command("status"))
+        dispatcher.message.register(self.telegram_disconnect, Command("disconnect"))
+        dispatcher.message.register(
+            self.telegram_message,
+            ~Command(re.compile(r".+"), ignore_mention=True),
+        )
 
-    async def telegram_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_message:
-            await update.effective_message.reply_text(
-                "Пересылка MAX ↔ Telegram.\n"
-                "/pair — создать одноразовый токен в этом чате\n"
-                "/connect <токен> — связать этот чат с токеном из другого мессенджера\n"
-                "/status — проверить связь\n"
-                "/disconnect — отключить связь\n"
-                "/id — показать ваш ID для настройки администраторов"
-            )
+    async def telegram_help(self, message: Message) -> None:
+        await message.reply(
+            "Пересылка MAX ↔ Telegram.\n"
+            "/pair — создать одноразовый токен в этом чате\n"
+            "/connect <токен> — связать этот чат с токеном из другого мессенджера\n"
+            "/status — проверить связь\n"
+            "/disconnect — отключить связь\n"
+            "/id — показать ваш ID для настройки администраторов"
+        )
 
-    async def telegram_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_message and update.effective_user:
-            await update.effective_message.reply_text(f"Ваш Telegram ID: {update.effective_user.id}")
+    async def telegram_id(self, message: Message) -> None:
+        if message.from_user:
+            await message.reply(f"Ваш Telegram ID: {message.from_user.id}")
 
-    async def telegram_pair(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._telegram_is_admin(update):
-            await self._admin_denied(update)
+    async def telegram_pair(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
             return
-        endpoint = self._telegram_endpoint(update)
-        if endpoint is None or update.effective_message is None:
-            return
+        endpoint = self._telegram_endpoint(message)
         token = self.store.create_token(endpoint)
-        await update.effective_message.reply_text(
+        await message.reply(
             f"Токен: {token}\nОтправьте в MAX: /connect {token}\n"
             "Токен действует 15 минут и используется один раз."
         )
 
-    async def telegram_connect(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._telegram_is_admin(update):
-            await self._admin_denied(update)
+    async def telegram_connect(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
             return
-        endpoint = self._telegram_endpoint(update)
-        message = update.effective_message
-        if endpoint is None or message is None:
-            return
-        token = context.args[0] if context.args else ""
+        endpoint = self._telegram_endpoint(message)
+        command = (message.text or "").split(maxsplit=1)
+        token = command[1].split(maxsplit=1)[0] if len(command) > 1 else ""
         if not re.fullmatch(r"[A-Fa-f0-9]{8}", token):
-            await message.reply_text("Использование: /connect <8-значный токен>")
+            await message.reply("Использование: /connect <8-значный токен>")
             return
         if self.store.connect(token, endpoint) is None:
-            await message.reply_text("Токен недействителен, истёк или создан в Telegram. Создайте новый токен в MAX.")
+            await message.reply("Токен недействителен, истёк или создан в Telegram. Создайте новый токен в MAX.")
             return
-        await message.reply_text("Чаты связаны. Сообщения будут пересылаться в обе стороны.")
+        await message.reply("Чаты связаны. Сообщения будут пересылаться в обе стороны.")
 
-    async def telegram_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._telegram_is_admin(update):
-            await self._admin_denied(update)
+    async def telegram_status(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
             return
-        endpoint = self._telegram_endpoint(update)
-        message = update.effective_message
-        if endpoint is not None and message is not None:
-            await message.reply_text(
-                "Чат связан с MAX." if self.store.peer_for(endpoint) else "Этот чат пока не связан."
-            )
+        endpoint = self._telegram_endpoint(message)
+        await message.reply(
+            "Чат связан с MAX." if self.store.peer_for(endpoint) else "Этот чат пока не связан."
+        )
 
-    async def telegram_disconnect(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._telegram_is_admin(update):
-            await self._admin_denied(update)
+    async def telegram_disconnect(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
             return
-        endpoint = self._telegram_endpoint(update)
-        message = update.effective_message
-        if endpoint is not None and message is not None:
-            removed = self.store.disconnect(endpoint)
-            await message.reply_text("Связь отключена." if removed else "У этого чата нет связи.")
+        endpoint = self._telegram_endpoint(message)
+        removed = self.store.disconnect(endpoint)
+        await message.reply("Связь отключена." if removed else "У этого чата нет связи.")
 
-    async def telegram_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        message = update.effective_message
-        endpoint = self._telegram_endpoint(update)
-        if message is None or endpoint is None:
-            return
+    async def telegram_message(self, message: Message, bot: Bot) -> None:
+        endpoint = self._telegram_endpoint(message)
         peer = self.store.peer_for(endpoint)
         if peer is None:
             return
-        sender = update.effective_user.full_name if update.effective_user else "Пользователь Telegram"
+        sender = message.from_user.full_name if message.from_user else "Пользователь Telegram"
         content = message.text or message.caption or ""
         relay_text = f"[Telegram: {sender}]\n{content}".rstrip()
         media = telegram_media(message)
         if media:
-            telegram_file = await context.bot.get_file(media.file_id)
+            telegram_file = await bot.get_file(media.file_id, request_timeout=60)
             if telegram_file.file_size and telegram_file.file_size > MAX_FILE_SIZE:
-                await message.reply_text("Файл больше лимита пересылки (20 MiB) и не был отправлен.")
+                await message.reply("Файл больше лимита пересылки (20 MiB) и не был отправлен.")
                 return
-            data = bytes(await telegram_file.download_as_bytearray())
+            if not telegram_file.file_path:
+                raise RuntimeError("Telegram API returned no file path")
+            downloaded_file = await bot.download_file(telegram_file.file_path, timeout=120)
+            if downloaded_file is None:
+                raise RuntimeError("Telegram API returned no downloaded file")
+            data = downloaded_file.read()
             if len(data) > MAX_FILE_SIZE:
-                await message.reply_text("Файл больше лимита пересылки (20 MiB) и не был отправлен.")
+                await message.reply("Файл больше лимита пересылки (20 MiB) и не был отправлен.")
                 return
             await self._send_to_max(
                 peer,
@@ -392,9 +387,9 @@ class Relay:
 
     async def _send_to_telegram(self, endpoint: Endpoint, text: str) -> None:
         # Telegram's API limit is higher than MAX's, so the same safe chunk size works.
-        application = self.telegram_application
+        bot = self.telegram_bot
         for chunk in split_text(text):
-            await application.bot.send_message(chat_id=endpoint.endpoint_id, text=chunk)
+            await bot.send_message(chat_id=endpoint.endpoint_id, text=chunk)
 
     async def _send_max_file_to_telegram(
         self,
@@ -405,43 +400,71 @@ class Relay:
         content: bytes,
         caption: str,
     ) -> None:
-        bot = self.telegram_application.bot
-        upload = InputFile(BytesIO(content), filename=filename)
+        bot = self.telegram_bot
+        upload = BufferedInputFile(content, filename=filename)
         caption_length = len(caption.encode("utf-16-le")) // 2
         send_caption = caption if caption_length <= 1024 else None
         extension = os.path.splitext(filename)[1].lower()
         if media_type == "image" and extension == ".gif":
-            await bot.send_animation(chat_id=endpoint.endpoint_id, animation=upload, caption=send_caption)
+            await bot.send_animation(
+                chat_id=endpoint.endpoint_id,
+                animation=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         elif media_type == "image" and (
             extension in {".jpg", ".jpeg", ".png"}
             or (not extension and mime_type in {"image/jpeg", "image/png"})
         ):
-            await bot.send_photo(chat_id=endpoint.endpoint_id, photo=upload, caption=send_caption)
+            await bot.send_photo(
+                chat_id=endpoint.endpoint_id,
+                photo=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         elif media_type == "video" and extension == ".mp4":
-            await bot.send_video(chat_id=endpoint.endpoint_id, video=upload, caption=send_caption)
+            await bot.send_video(
+                chat_id=endpoint.endpoint_id,
+                video=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         elif media_type == "audio" and extension in {".mp3", ".m4a"}:
-            await bot.send_audio(chat_id=endpoint.endpoint_id, audio=upload, caption=send_caption)
+            await bot.send_audio(
+                chat_id=endpoint.endpoint_id,
+                audio=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         elif media_type == "audio" and extension == ".ogg":
-            await bot.send_voice(chat_id=endpoint.endpoint_id, voice=upload, caption=send_caption)
+            await bot.send_voice(
+                chat_id=endpoint.endpoint_id,
+                voice=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         else:
-            await bot.send_document(chat_id=endpoint.endpoint_id, document=upload, caption=send_caption)
+            await bot.send_document(
+                chat_id=endpoint.endpoint_id,
+                document=upload,
+                caption=send_caption,
+                request_timeout=120,
+            )
         if send_caption is None and caption:
             await self._send_to_telegram(endpoint, caption)
 
-    def attach_application(self, application: Application) -> None:
-        self.telegram_application = application
+    def attach_bot(self, bot: Bot) -> None:
+        self.telegram_bot = bot
 
-    def _telegram_is_admin(self, update: Update) -> bool:
-        return bool(update.effective_user and update.effective_user.id in self.telegram_admin_ids)
+    def _telegram_is_admin(self, message: Message) -> bool:
+        return bool(message.from_user and message.from_user.id in self.telegram_admin_ids)
 
-    async def _admin_denied(self, update: Update) -> None:
-        if update.effective_message:
-            await update.effective_message.reply_text("Команда доступна только администраторам.")
+    async def _admin_denied(self, message: Message) -> None:
+        await message.reply("Команда доступна только администраторам.")
 
     @staticmethod
-    def _telegram_endpoint(update: Update) -> Endpoint | None:
-        chat = update.effective_chat
-        return Endpoint("telegram", chat.id) if chat else None
+    def _telegram_endpoint(message: Message) -> Endpoint:
+        return Endpoint("telegram", message.chat.id)
 
     @staticmethod
     def _telegram_attachment_label(message: Any) -> str:

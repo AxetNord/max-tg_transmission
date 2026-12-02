@@ -49,8 +49,8 @@ class Settings:
         proxy_url = os.getenv("TELEGRAM_PROXY_URL") or None
         if proxy_url:
             proxy = urlsplit(proxy_url)
-            if proxy.scheme not in {"http", "https", "socks5"} or not proxy.hostname:
-                raise ValueError("TELEGRAM_PROXY_URL must be an http(s):// or socks5:// proxy URL")
+            if proxy.scheme not in {"http", "socks5"} or not proxy.hostname:
+                raise ValueError("TELEGRAM_PROXY_URL must be an http:// or socks5:// proxy URL")
 
         return cls(
             telegram_token=os.environ["TELEGRAM_BOT_TOKEN"],

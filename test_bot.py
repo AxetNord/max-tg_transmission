@@ -1,10 +1,15 @@
 import logging
+import re
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from aiogram import Bot
+from aiogram.filters import Command
+from aiogram.types import Chat, Message, MessageEntity, User
 import httpx
 
 from bot import TelegramMedia, split_text, telegram_media
@@ -51,6 +56,38 @@ class TelegramTokenRedactionTests(unittest.TestCase):
 
         self.assertNotIn(token, record.exc_text or "")
         self.assertIn("bot[REDACTED]/sendMessage", record.exc_text or "")
+
+
+class AiogramCommandFilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fallback_matches_messages_but_not_unknown_commands(self) -> None:
+        bot = Bot(token="123456:example_token")
+        command_filter = ~Command(re.compile(r".+"), ignore_mention=True)
+        try:
+            for text, entities, expected in (
+                (
+                    "/unknown",
+                    [MessageEntity(type="bot_command", offset=0, length=8)],
+                    False,
+                ),
+                (
+                    "/unknown@another_bot",
+                    [MessageEntity(type="bot_command", offset=0, length=20)],
+                    False,
+                ),
+                ("ordinary text", None, True),
+            ):
+                message = Message(
+                    message_id=1,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=123, type="private"),
+                    from_user=User(id=1, is_bot=False, first_name="Tester"),
+                    text=text,
+                    entities=entities,
+                ).as_(bot)
+                result = await command_filter(message, bot)
+                self.assertEqual(bool(result), expected)
+        finally:
+            await bot.session.close()
 
 
 class MaxMediaAPITests(unittest.IsolatedAsyncioTestCase):
@@ -177,6 +214,20 @@ class MediaAndConfigTests(unittest.TestCase):
             settings = Settings.from_env()
 
         self.assertEqual(settings.telegram_proxy_url, "socks5://proxy.example:1080")
+
+    def test_https_telegram_proxy_is_rejected(self) -> None:
+        environment = {
+            "TELEGRAM_BOT_TOKEN": "telegram",
+            "MAX_BOT_TOKEN": "max",
+            "MAX_WEBHOOK_URL": "https://relay.example/max/webhook",
+            "MAX_WEBHOOK_SECRET": "valid_secret",
+            "TELEGRAM_ADMIN_IDS": "1",
+            "MAX_ADMIN_IDS": "2",
+            "TELEGRAM_PROXY_URL": "https://proxy.example:3128",
+        }
+        with patch.dict("os.environ", environment, clear=True):
+            with self.assertRaisesRegex(ValueError, "http:// or socks5://"):
+                Settings.from_env()
 
     def test_max_media_url_accepts_official_storage_and_rejects_private_hosts(self) -> None:
         MaxAPI._validate_media_url("https://iu.oneme.ru/uploadImage?sig=example")
