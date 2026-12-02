@@ -3,6 +3,7 @@ import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -11,6 +12,7 @@ from aiogram import Bot
 from aiogram.filters import Command
 from aiogram.types import Chat, Message, MessageEntity, User
 import httpx
+from PIL import Image
 
 from bot import Relay, TelegramMedia, split_text, telegram_media
 from config import Settings
@@ -215,7 +217,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "message": {
                 "sender": {"user_id": 101, "first_name": "Alex"},
                 "recipient": {"chat_type": "group", "chat_id": 101},
-                "body": None,
+                "body": {"text": "Комментарий к пересылке"},
                 "link": {
                     "type": "forward",
                     "message": {
@@ -228,7 +230,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
 
         relay._send_to_telegram.assert_awaited_once_with(
             telegram_endpoint,
-            "[MAX: Alex]\nТекст оригинала",
+            "[MAX: Alex]\nКомментарий к пересылке\nТекст оригинала",
         )
 
     async def test_forwarded_photo_is_downloaded_from_original_message(self) -> None:
@@ -254,11 +256,12 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "message": {
                 "sender": {"user_id": 101, "first_name": "Alex"},
                 "recipient": {"chat_type": "group", "chat_id": 101},
-                "body": None,
+                "body": {"text": "Комментарий к фото"},
                 "link": {
                     "type": "forward",
                     "message": {
                         "mid": "source-photo",
+                        "text": "Текст у фотографии",
                         "attachments": [image],
                     },
                 },
@@ -272,8 +275,39 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "image.jpg",
             "image/jpeg",
             b"photo-data",
-            "[MAX: Alex]",
+            "[MAX: Alex]\nКомментарий к фото\nТекст у фотографии",
         )
+
+    async def test_webp_image_is_sent_as_telegram_photo(self) -> None:
+        telegram_endpoint = Endpoint("telegram", -202)
+        bot = SimpleNamespace(
+            send_photo=AsyncMock(),
+            send_document=AsyncMock(),
+        )
+        relay = Relay(SimpleNamespace(), SimpleNamespace(), frozenset(), frozenset())
+        relay.attach_bot(bot)
+        webp = BytesIO()
+        Image.new("RGB", (2, 2), (20, 120, 220)).save(webp, format="WEBP")
+
+        await relay._send_max_file_to_telegram(
+            telegram_endpoint,
+            "image",
+            "photo.webp",
+            "image/webp",
+            webp.getvalue(),
+            "[MAX: Alex]\nПодпись фото",
+        )
+
+        bot.send_photo.assert_awaited_once()
+        self.assertEqual(
+            bot.send_photo.await_args.kwargs["caption"],
+            "[MAX: Alex]\nПодпись фото",
+        )
+        self.assertEqual(
+            bot.send_photo.await_args.kwargs["photo"].filename,
+            "photo.jpg",
+        )
+        bot.send_document.assert_not_awaited()
 
     async def test_unavailable_forwarded_photo_does_not_fail_webhook(self) -> None:
         telegram_endpoint = Endpoint("telegram", -202)

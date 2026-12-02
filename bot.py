@@ -4,12 +4,14 @@ import mimetypes
 import os
 import re
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Any
 
 import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, Message
+from PIL import Image, UnidentifiedImageError
 
 from max_api import MaxAPI
 from store import Endpoint, PairStore
@@ -117,6 +119,41 @@ def _max_message_text(body: dict[str, Any]) -> str:
             if forwarded_text:
                 return forwarded_text
     return ""
+
+
+def _combined_message_text(*bodies: dict[str, Any]) -> str:
+    texts: list[str] = []
+    for body in bodies:
+        text = _max_message_text(body)
+        if text and text not in texts:
+            texts.append(text)
+    return "\n".join(texts)
+
+
+def _normalize_telegram_image(
+    content: bytes, filename: str, mime_type: str
+) -> tuple[bytes, str, str]:
+    extension = os.path.splitext(filename)[1].lower()
+    if extension in {".jpg", ".jpeg", ".png", ".gif"} and mime_type != "image/webp":
+        return content, filename, mime_type
+    try:
+        with Image.open(BytesIO(content)) as image:
+            preserve_alpha = "A" in image.getbands() or "transparency" in image.info
+            image_format = "PNG" if preserve_alpha else "JPEG"
+            output = BytesIO()
+            if preserve_alpha:
+                image.convert("RGBA").save(output, format=image_format, optimize=True)
+                extension = ".png"
+                mime_type = "image/png"
+            else:
+                image.convert("RGB").save(
+                    output, format=image_format, quality=90, optimize=True
+                )
+                extension = ".jpg"
+                mime_type = "image/jpeg"
+    except (UnidentifiedImageError, OSError):
+        return content, filename, mime_type
+    return output.getvalue(), f"{os.path.splitext(filename)[0]}{extension}", mime_type
 
 
 class Relay:
@@ -271,7 +308,7 @@ class Relay:
         is_forwarded = isinstance(message_link, dict) and message_link.get("type") == "forward"
         forwarded_body = message_link.get("message") if is_forwarded else None
         content_body = forwarded_body if isinstance(forwarded_body, dict) else body
-        text = _max_message_text(content_body) or _max_message_text(body)
+        text = _combined_message_text(body, content_body)
         command = text.strip().split(maxsplit=1)
         command_name = command[0].split("@", maxsplit=1)[0].lower() if command else ""
         if is_forwarded:
@@ -471,6 +508,10 @@ class Relay:
         caption: str,
     ) -> None:
         bot = self.telegram_bot
+        if media_type == "image":
+            content, filename, mime_type = _normalize_telegram_image(
+                content, filename, mime_type
+            )
         upload = BufferedInputFile(content, filename=filename)
         caption_length = len(caption.encode("utf-16-le")) // 2
         send_caption = caption if caption_length <= 1024 else None
