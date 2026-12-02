@@ -1,10 +1,12 @@
 import asyncio
+import logging
 import mimetypes
 import os
 import re
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, Message
@@ -15,6 +17,7 @@ from store import Endpoint, PairStore
 
 MAX_TEXT_LIMIT = 3900
 MAX_FILE_SIZE = 20 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -296,12 +299,28 @@ class Relay:
             if isinstance(item, dict) and item.get("type") in {"image", "video", "audio", "file"}
         ]
         attachment_message_id = str(content_body.get("mid") or message_id)
-        if media_attachments and attachment_message_id:
-            refreshed = await self.max_api.get_message(attachment_message_id)
-            refreshed_body = refreshed.get("body") or refreshed
-            refreshed_attachments = refreshed_body.get("attachments") or []
-            if len(refreshed_attachments) == len(attachments):
-                attachments = refreshed_attachments
+        needs_refresh = not is_forwarded or any(
+            not self._find_media_url(item.get("payload") or {})
+            and not (
+                item.get("type") == "video"
+                and isinstance((item.get("payload") or {}).get("token"), str)
+            )
+            for item in media_attachments
+        )
+        if media_attachments and attachment_message_id and needs_refresh:
+            try:
+                refreshed = await self.max_api.get_message(attachment_message_id)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+                logger.warning(
+                    "MAX original message is unavailable; using attachment data from webhook"
+                )
+            else:
+                refreshed_body = refreshed.get("body") or refreshed
+                refreshed_attachments = refreshed_body.get("attachments") or []
+                if len(refreshed_attachments) == len(attachments):
+                    attachments = refreshed_attachments
 
         transferred = 0
         sent_media = 0

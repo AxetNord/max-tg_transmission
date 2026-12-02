@@ -265,7 +265,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             },
         })
 
-        max_api.get_message.assert_awaited_once_with("source-photo")
+        max_api.get_message.assert_not_awaited()
         relay._send_max_file_to_telegram.assert_awaited_once_with(
             telegram_endpoint,
             "image",
@@ -273,6 +273,51 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "image/jpeg",
             b"photo-data",
             "[MAX: Alex]",
+        )
+
+    async def test_unavailable_forwarded_photo_does_not_fail_webhook(self) -> None:
+        telegram_endpoint = Endpoint("telegram", -202)
+        store = SimpleNamespace(
+            peer_for=lambda _endpoint: telegram_endpoint,
+            was_delivered=lambda *_args: False,
+            mark_delivered=lambda *_args: None,
+        )
+        request = httpx.Request(
+            "GET", "https://platform-api2.max.ru/messages/source-photo"
+        )
+        response = httpx.Response(404, request=request)
+        max_api = SimpleNamespace(
+            get_message=AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    "Not Found", request=request, response=response
+                )
+            )
+        )
+        relay = Relay(store, max_api, frozenset(), frozenset())
+        relay._send_to_telegram = AsyncMock()
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "message": {
+                "sender": {"user_id": 101, "first_name": "Alex"},
+                "recipient": {"chat_type": "group", "chat_id": 101},
+                "body": None,
+                "link": {
+                    "type": "forward",
+                    "message": {
+                        "mid": "source-photo",
+                        "attachments": [{
+                            "type": "image",
+                            "payload": {"photo_id": 123},
+                        }],
+                    },
+                },
+            },
+        })
+
+        relay._send_to_telegram.assert_awaited_once_with(
+            telegram_endpoint,
+            "[MAX: Alex]\n[Не удалось переслать вложения MAX: image]",
         )
 
 
