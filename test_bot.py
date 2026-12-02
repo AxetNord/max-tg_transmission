@@ -5,14 +5,14 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
 from aiogram.filters import Command
 from aiogram.types import Chat, Message, MessageEntity, User
 import httpx
 
-from bot import TelegramMedia, split_text, telegram_media
+from bot import Relay, TelegramMedia, split_text, telegram_media
 from config import Settings
 from main import TelegramTokenRedactionFilter
 from max_api import MAX_API_BASE, MaxAPI
@@ -197,6 +197,38 @@ class SplitTextTests(unittest.TestCase):
 
         self.assertTrue(all(len(chunk) <= 120 for chunk in chunks))
         self.assertEqual("".join(chunks), text)
+
+
+class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_forwarded_message_text_is_sent_to_telegram(self) -> None:
+        telegram_endpoint = Endpoint("telegram", -202)
+        store = SimpleNamespace(
+            peer_for=lambda _endpoint: telegram_endpoint,
+            was_delivered=lambda *_args: False,
+            mark_delivered=lambda *_args: None,
+        )
+        relay = Relay(store, SimpleNamespace(), frozenset(), frozenset())
+        relay._send_to_telegram = AsyncMock()
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "message": {
+                "sender": {"user_id": 101, "first_name": "Alex"},
+                "recipient": {"chat_type": "group", "chat_id": 101},
+                "body": {
+                    "mid": "forwarded-1",
+                    "attachments": [{
+                        "type": "forward",
+                        "payload": {"message": {"body": {"text": "Текст оригинала"}}},
+                    }],
+                },
+            },
+        })
+
+        relay._send_to_telegram.assert_awaited_once_with(
+            telegram_endpoint,
+            "[MAX: Alex]\nТекст оригинала",
+        )
 
 
 class MediaAndConfigTests(unittest.TestCase):

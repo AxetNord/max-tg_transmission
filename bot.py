@@ -74,6 +74,48 @@ def split_text(text: str, limit: int = MAX_TEXT_LIMIT) -> list[str]:
     return chunks
 
 
+def _nested_message_text(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in ("text", "caption"):
+            text = value.get(key)
+            if isinstance(text, str) and text.strip():
+                return text
+        for child in value.values():
+            text = _nested_message_text(child)
+            if text:
+                return text
+    elif isinstance(value, list):
+        for child in value:
+            text = _nested_message_text(child)
+            if text:
+                return text
+    return ""
+
+
+def _max_message_text(body: dict[str, Any]) -> str:
+    text = body.get("text") or body.get("caption")
+    if isinstance(text, str) and text.strip():
+        return text
+
+    for key in ("forward", "forwarded_message", "forwarded_messages"):
+        forwarded_text = _nested_message_text(body.get(key))
+        if forwarded_text:
+            return forwarded_text
+
+    attachments = body.get("attachments") or []
+    if isinstance(attachments, list):
+        for attachment in attachments:
+            if not isinstance(attachment, dict):
+                continue
+            attachment_type = str(attachment.get("type", "")).lower()
+            if "forward" not in attachment_type and attachment_type != "message":
+                continue
+            forwarded_text = _nested_message_text(attachment.get("payload", attachment))
+            if forwarded_text:
+                return forwarded_text
+    return ""
+
+
 class Relay:
     def __init__(
         self,
@@ -222,7 +264,7 @@ class Relay:
         message_id = str(body.get("mid", ""))
         if message_id and self.store.was_delivered("max", message_id):
             return
-        text = body.get("text") or ""
+        text = _max_message_text(body)
         command = text.strip().split(maxsplit=1)
         command_name = command[0].split("@", maxsplit=1)[0].lower() if command else ""
         if command_name == "/id":
@@ -241,7 +283,7 @@ class Relay:
         sender_name = " ".join(
             part for part in (sender.get("first_name"), sender.get("last_name")) if part
         ) or "Пользователь MAX"
-        relay_text = f"[MAX: {sender_name}]\n{body.get('text') or ''}".rstrip()
+        relay_text = f"[MAX: {sender_name}]\n{text}".rstrip()
         attachments = body.get("attachments") or []
         media_attachments = [
             item for item in attachments
@@ -261,6 +303,8 @@ class Relay:
             if not isinstance(item, dict):
                 continue
             media_type = item.get("type")
+            if str(media_type).lower() in {"forward", "forwarded_message", "message"}:
+                continue
             if media_type not in {"image", "video", "audio", "file"}:
                 skipped.append(str(media_type or "неизвестное"))
                 continue
