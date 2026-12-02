@@ -25,13 +25,14 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py config.py main.py max_api.py store.py ./
+COPY entrypoint.py ./
 RUN useradd --system --uid 10001 --create-home app \
     && mkdir /data \
     && chown app:app /data
 
 ENV DATABASE_PATH=/data/relay.sqlite3
 VOLUME ["/data"]
-USER app
 EXPOSE 8000
 
+ENTRYPOINT ["python", "entrypoint.py"]
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
