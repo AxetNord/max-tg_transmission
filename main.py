@@ -135,7 +135,7 @@ async def max_webhook(
         and not isinstance(message, dict)
     ):
         logger.warning(
-            "MAX message_created update has no message object; check bot read_all_messages permission"
+            "MAX message_created update has no message object; relay will try chat/timestamp recovery"
         )
     await request.app.state.relay.handle_max_update(payload)
     return {"status": "ok"}

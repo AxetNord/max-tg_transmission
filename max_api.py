@@ -139,10 +139,28 @@ class MaxAPI:
             raise RuntimeError("MAX message API returned an invalid message")
         return message
 
+    async def get_messages(self, chat_id: int, count: int = 100) -> list[dict[str, object]]:
+        response = await self.client.get(
+            "/messages", params={"chat_id": chat_id, "count": count}
+        )
+        response.raise_for_status()
+        result = response.json()
+        messages = result.get("messages", []) if isinstance(result, dict) else result
+        if not isinstance(messages, list):
+            raise RuntimeError("MAX messages API returned an invalid message list")
+        return [message for message in messages if isinstance(message, dict)]
+
     async def get_video_url(self, video_token: str) -> str | None:
+        details = await self.get_video_details(video_token)
+        return self.video_url_from_details(details)
+
+    async def get_video_details(self, video_token: str) -> dict[str, object]:
         response = await self.client.get(f"/videos/{quote(video_token, safe='')}")
         response.raise_for_status()
-        return self.video_url_from_details(response.json())
+        details = response.json()
+        if not isinstance(details, dict):
+            raise RuntimeError("MAX video API returned invalid details")
+        return details
 
     @staticmethod
     def video_url_from_details(details: dict[str, object]) -> str | None:

@@ -341,6 +341,7 @@ class Relay:
             return
         message = payload.get("message")
         if not isinstance(message, dict):
+            await self._recover_missing_max_message(payload)
             return
         sender = message.get("sender") or {}
         raw_body = message.get("body")
@@ -414,7 +415,7 @@ class Relay:
             if isinstance(item, dict) and item.get("type") in {"image", "video", "audio", "file"}
         ]
         attachment_message_id = str(content_body.get("mid") or message_id)
-        needs_refresh = not is_forwarded or any(
+        needs_refresh = any(
             not self._find_media_url(item.get("payload") or {})
             and not (
                 item.get("type") == "video"
@@ -452,8 +453,10 @@ class Relay:
                 continue
             raw_payload = item.get("payload")
             payload = raw_payload if isinstance(raw_payload, dict) else {}
+            video_details: dict[str, Any] = {}
             if media_type == "video" and isinstance(payload.get("token"), str):
-                url = await self.max_api.get_video_url(payload["token"])
+                video_details = await self.max_api.get_video_details(payload["token"])
+                url = self.max_api.video_url_from_details(video_details)
             else:
                 url = self._find_media_url(payload)
             if not url:
@@ -486,6 +489,10 @@ class Relay:
                 "filename": filename,
                 "content_type": mime_type,
                 "content": content,
+                "video_note": media_type == "video" and (
+                    message.get("_relay_recovered_empty_update") is True
+                    or self._is_video_note(payload, video_details)
+                ),
             })
             sent_media += 1
 
@@ -502,6 +509,73 @@ class Relay:
                 "max", source_message_id, peer, relay_text, media_to_deliver, after_text
             )
 
+    async def _recover_missing_max_message(self, update: dict[str, Any]) -> None:
+        try:
+            event_timestamp = int(update["timestamp"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Cannot recover MAX message_created update without a valid timestamp")
+            return
+        if event_timestamp < 1_000_000_000_000:
+            event_timestamp *= 1000
+
+        endpoints = [
+            endpoint
+            for endpoint in self.store.paired_max_endpoints()
+            if endpoint.kind == "chat"
+        ]
+        if not endpoints:
+            logger.warning("Cannot recover empty MAX update: no paired MAX group chats")
+            return
+
+        candidates: dict[tuple[int, str], dict[str, Any]] = {}
+        for endpoint in endpoints:
+            try:
+                messages = await self.max_api.get_messages(endpoint.endpoint_id, count=100)
+            except Exception as error:
+                logger.warning(
+                    "Could not inspect MAX chat %s for empty update: %s",
+                    endpoint.endpoint_id,
+                    error,
+                )
+                continue
+            for message in messages:
+                message_sender = message.get("sender") or {}
+                if message_sender.get("is_bot"):
+                    continue
+                message_timestamp = message.get("timestamp")
+                if not isinstance(message_timestamp, (int, float)):
+                    continue
+                if abs(int(message_timestamp) - event_timestamp) > 5000:
+                    continue
+                recipient = message.get("recipient") or {}
+                if recipient.get("chat_id") != endpoint.endpoint_id:
+                    continue
+                body = message.get("body") or {}
+                attachments = body.get("attachments") or []
+                if not any(
+                    isinstance(item, dict) and item.get("type") == "video"
+                    for item in attachments
+                ):
+                    continue
+                message_id = str(body.get("mid") or message.get("mid") or "")
+                if message_id:
+                    candidates[(endpoint.endpoint_id, message_id)] = message
+
+        if len(candidates) != 1:
+            logger.warning(
+                "Could not uniquely recover empty MAX message_created update: %s video candidates",
+                len(candidates),
+            )
+            return
+        recovered_message = dict(next(iter(candidates.values())))
+        recovered_message["_relay_recovered_empty_update"] = True
+        logger.info("Recovered one MAX video message by chat and timestamp")
+        await self.handle_max_update({
+            "update_type": "message_created",
+            "timestamp": update["timestamp"],
+            "message": recovered_message,
+        })
+
     async def _enqueue_delivery(
         self,
         source_platform: str,
@@ -517,6 +591,7 @@ class Relay:
                 "filename": item["filename"],
                 "content_type": item["content_type"],
                 "content": base64.b64encode(item["content"]).decode("ascii"),
+                "video_note": bool(item.get("video_note", False)),
             }
             for item in media or []
         ]
@@ -561,6 +636,7 @@ class Relay:
                             entry["content_type"],
                             entry["content"],
                             payload["text"] if index == 0 else "",
+                            bool(entry.get("video_note", False)),
                         )
                 elif payload["text"]:
                     await self._send_to_telegram(destination, payload["text"])
@@ -611,6 +687,15 @@ class Relay:
             lines.append(line)
         lines.append("Удалить: /queue_delete <id>")
         return "\n\n".join(lines)[:MAX_TEXT_LIMIT]
+
+    @staticmethod
+    def _is_video_note(
+        payload: dict[str, Any], video_details: dict[str, Any]
+    ) -> bool:
+        for value in (payload, video_details):
+            if value.get("is_round") is True or value.get("is_video_note") is True:
+                return True
+        return False
 
     async def _handle_max_command(
         self, endpoint: Endpoint, sender: dict[str, Any], command: str, argument: str
@@ -705,6 +790,7 @@ class Relay:
         mime_type: str,
         content: bytes,
         caption: str,
+        video_note: bool = False,
     ) -> None:
         bot = self.telegram_bot
         if media_type == "image":
@@ -712,6 +798,15 @@ class Relay:
                 content, filename, mime_type
             )
         upload = BufferedInputFile(content, filename=filename)
+        if media_type == "video" and video_note:
+            await bot.send_video_note(
+                chat_id=endpoint.endpoint_id,
+                video_note=upload,
+                request_timeout=120,
+            )
+            if caption:
+                await self._send_to_telegram(endpoint, caption)
+            return
         caption_length = len(caption.encode("utf-16-le")) // 2
         send_caption = caption if caption_length <= 1024 else None
         extension = os.path.splitext(filename)[1].lower()

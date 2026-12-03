@@ -206,6 +206,12 @@ class PairStore:
         ).fetchone()
         return Endpoint("max", row["max_id"], row["max_kind"]) if row else None
 
+    def paired_max_endpoints(self) -> list[Endpoint]:
+        rows = self.connection.execute(
+            "SELECT DISTINCT max_id, max_kind FROM pairings ORDER BY max_id, max_kind"
+        ).fetchall()
+        return [Endpoint("max", row["max_id"], row["max_kind"]) for row in rows]
+
     def disconnect(self, endpoint: Endpoint) -> bool:
         if endpoint.platform == "max":
             cursor = self.connection.execute(

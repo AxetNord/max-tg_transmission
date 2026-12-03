@@ -154,6 +154,29 @@ class MaxMediaAPITests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(token, "ticket-token")
 
+    async def test_get_messages_requests_recent_messages_for_chat(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def responder(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={"messages": [{"timestamp": 123, "body": {"mid": "video-1"}}]},
+                request=request,
+            )
+
+        self.api.client = httpx.AsyncClient(
+            base_url=MAX_API_BASE,
+            headers={"Authorization": "test-token"},
+            transport=httpx.MockTransport(responder),
+        )
+
+        messages = await self.api.get_messages(101, count=100)
+
+        self.assertEqual(messages[0]["body"]["mid"], "video-1")
+        self.assertEqual(requests[0].url.params["chat_id"], "101")
+        self.assertEqual(requests[0].url.params["count"], "100")
+
 
 class PairStoreTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -304,6 +327,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "image/jpeg",
             b"photo-data",
             "[MAX: Alex]\nКомментарий к фото\nТекст у фотографии",
+            False,
         )
 
     async def test_webp_image_is_sent_as_telegram_photo(self) -> None:
@@ -336,6 +360,41 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "photo.jpg",
         )
         bot.send_document.assert_not_awaited()
+
+    async def test_video_note_uses_telegram_send_video_note(self) -> None:
+        telegram_endpoint = Endpoint("telegram", -202)
+        bot = SimpleNamespace(
+            send_video_note=AsyncMock(),
+            send_video=AsyncMock(),
+        )
+        relay = Relay(SimpleNamespace(), SimpleNamespace(), frozenset(), frozenset())
+        relay.attach_bot(bot)
+        relay._send_to_telegram = AsyncMock()
+
+        await relay._send_max_file_to_telegram(
+            telegram_endpoint,
+            "video",
+            "circle.mp4",
+            "video/mp4",
+            b"video-data",
+            "[MAX: Alex]\nТекст кружка",
+            True,
+        )
+
+        bot.send_video_note.assert_awaited_once()
+        bot.send_video.assert_not_awaited()
+        relay._send_to_telegram.assert_awaited_once_with(
+            telegram_endpoint,
+            "[MAX: Alex]\nТекст кружка",
+        )
+
+    def test_square_video_without_round_marker_is_not_a_video_note(self) -> None:
+        self.assertFalse(
+            Relay._is_video_note(
+                {},
+                {"thumbnail": {"width": 240, "height": 240, "duration": 30}},
+            )
+        )
 
     async def test_unavailable_forwarded_photo_does_not_fail_webhook(self) -> None:
         telegram_endpoint = Endpoint("telegram", -202)
@@ -375,6 +434,48 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
         relay._send_to_telegram.assert_awaited_once_with(
             telegram_endpoint,
             "[MAX: Alex]\n[Не удалось переслать вложения MAX: image]",
+        )
+
+    async def test_empty_webhook_recovers_unique_video_by_timestamp(self) -> None:
+        timestamp = 1_700_000_000_000
+        recovered_message = {
+            "timestamp": timestamp,
+            "sender": {"user_id": 303, "first_name": "MAX user"},
+            "recipient": {"chat_id": 101, "chat_type": "chat"},
+            "body": {
+                "mid": "circle-1",
+                "attachments": [{
+                    "type": "video",
+                    "payload": {"token": "video-token"},
+                }],
+            },
+        }
+        max_api = SimpleNamespace(
+            get_messages=AsyncMock(return_value=[recovered_message]),
+            get_video_details=AsyncMock(return_value={
+                "urls": {"mp4_480": "https://cdn.oneme.ru/circle.mp4"},
+                "thumbnail": {"width": 240, "height": 240, "duration": 30},
+            }),
+            video_url_from_details=MaxAPI.video_url_from_details,
+            download_media=AsyncMock(return_value=(b"video-data", "video/mp4")),
+        )
+        relay = Relay(self.store, max_api, frozenset(), frozenset())
+        relay._send_max_file_to_telegram = AsyncMock()
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "timestamp": timestamp,
+        })
+
+        max_api.get_messages.assert_awaited_once_with(101, count=100)
+        relay._send_max_file_to_telegram.assert_awaited_once_with(
+            Endpoint("telegram", -202),
+            "video",
+            "video.mp4",
+            "video/mp4",
+            b"video-data",
+            "[MAX: MAX user]",
+            True,
         )
 
     async def test_failed_delivery_stays_queued_and_can_be_retried(self) -> None:
