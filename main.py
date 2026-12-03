@@ -122,5 +122,12 @@ async def max_webhook(
     if secret is None or not hmac.compare_digest(secret, expected):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
     payload = await request.json()
+    message = payload.get("message") if isinstance(payload, dict) else None
+    logger.info(
+        "Received MAX webhook: update_type=%s payload_keys=%s message_keys=%s",
+        payload.get("update_type") if isinstance(payload, dict) else None,
+        sorted(payload) if isinstance(payload, dict) else [],
+        sorted(message) if isinstance(message, dict) else [],
+    )
     await request.app.state.relay.handle_max_update(payload)
     return {"status": "ok"}
