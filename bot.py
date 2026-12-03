@@ -134,6 +134,32 @@ def _combined_message_text(*bodies: dict[str, Any]) -> str:
     return "\n".join(texts)
 
 
+def _attachment_shapes(body: Any) -> list[str]:
+    if not isinstance(body, dict):
+        return []
+    attachments = body.get("attachments")
+    if not isinstance(attachments, list):
+        return []
+    shapes: list[str] = []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            shapes.append(type(attachment).__name__)
+            continue
+        raw_payload = attachment.get("payload")
+        payload = raw_payload if isinstance(raw_payload, dict) else {}
+        metadata = {
+            key: payload[key]
+            for key in ("width", "height", "duration", "is_round", "is_video_note")
+            if key in payload
+        }
+        shapes.append(
+            f"{attachment.get('type', 'unknown')}"
+            f"(keys={','.join(sorted(attachment))};"
+            f"payload_keys={','.join(sorted(payload))};metadata={metadata})"
+        )
+    return shapes
+
+
 def _normalize_telegram_image(
     content: bytes, filename: str, mime_type: str
 ) -> tuple[bytes, str, str]:
@@ -317,6 +343,22 @@ class Relay:
         if not isinstance(message, dict):
             return
         sender = message.get("sender") or {}
+        raw_body = message.get("body")
+        raw_link = message.get("link")
+        linked_body = raw_link.get("message") if isinstance(raw_link, dict) else None
+        logger.info(
+            "MAX message shape: update=%s message_keys=%s body_is_null=%s body_keys=%s "
+            "link_type=%s link_message_keys=%s body_attachments=%s linked_attachments=%s sender_is_bot=%s",
+            payload.get("update_type"),
+            sorted(message),
+            raw_body is None,
+            sorted(raw_body) if isinstance(raw_body, dict) else [],
+            raw_link.get("type") if isinstance(raw_link, dict) else None,
+            sorted(linked_body) if isinstance(linked_body, dict) else [],
+            _attachment_shapes(raw_body),
+            _attachment_shapes(linked_body),
+            sender.get("is_bot"),
+        )
         if sender.get("is_bot"):
             return
         recipient = message.get("recipient") or {}
