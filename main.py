@@ -67,11 +67,13 @@ async def lifespan(app: FastAPI):
     relay.install_telegram_handlers(dispatcher)
 
     polling_task: asyncio.Task[None] | None = None
+    queue_task: asyncio.Task[None] | None = None
     try:
         await telegram.get_me()
         await max_api.subscribe(settings.max_webhook_url, settings.max_webhook_secret)
         app.state.relay = relay
         app.state.webhook_secret = settings.max_webhook_secret
+        queue_task = asyncio.create_task(relay.run_queue_worker())
         polling_task = asyncio.create_task(
             dispatcher.start_polling(
                 telegram,
@@ -92,6 +94,12 @@ async def lifespan(app: FastAPI):
             if polling_task:
                 await polling_task
         finally:
+            if queue_task:
+                queue_task.cancel()
+                try:
+                    await queue_task
+                except asyncio.CancelledError:
+                    pass
             await telegram.session.close()
             await max_api.close()
             store.connection.close()

@@ -191,6 +191,33 @@ class PairStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.peer_for(max_chat))
         self.assertFalse(self.store.disconnect(telegram_chat))
 
+    def test_queue_payload_survives_reopen_and_delete_marks_source_handled(self) -> None:
+        item_id = self.store.enqueue_delivery(
+            "telegram",
+            "-202:77",
+            Endpoint("max", 101),
+            {"text": "message", "media": [{"content": "cGhvdG8="}]},
+        )
+        self.store.record_queue_failure(item_id, "MAX returned 400", 60)
+        self.store.connection.close()
+        self.store = PairStore(str(Path(self.temp_dir.name) / "test.sqlite3"))
+        self.store.initialize()
+
+        item = self.store.queue_item(item_id)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["payload"]["media"][0]["content"], "cGhvdG8=")
+        self.assertEqual(item["attempts"], 1)
+        self.assertEqual(item["last_error"], "MAX returned 400")
+        self.assertEqual(self.store.enqueue_delivery(
+            "telegram",
+            "-202:77",
+            Endpoint("max", 101),
+            {"text": "duplicate", "media": []},
+        ), item_id)
+
+        self.assertTrue(self.store.delete_queue_item(item_id))
+        self.assertTrue(self.store.was_delivered("telegram", "-202:77"))
+
 
 class SplitTextTests(unittest.TestCase):
     def test_split_respects_limit_and_preserves_every_character(self) -> None:
@@ -202,14 +229,20 @@ class SplitTextTests(unittest.TestCase):
 
 
 class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.store = PairStore(str(Path(self.temp_dir.name) / "queue.sqlite3"))
+        self.store.initialize()
+        token = self.store.create_token(Endpoint("max", 101))
+        self.store.connect(token, Endpoint("telegram", -202))
+
+    def tearDown(self) -> None:
+        self.store.connection.close()
+        self.temp_dir.cleanup()
+
     async def test_forwarded_message_text_is_sent_to_telegram(self) -> None:
         telegram_endpoint = Endpoint("telegram", -202)
-        store = SimpleNamespace(
-            peer_for=lambda _endpoint: telegram_endpoint,
-            was_delivered=lambda *_args: False,
-            mark_delivered=lambda *_args: None,
-        )
-        relay = Relay(store, SimpleNamespace(), frozenset(), frozenset())
+        relay = Relay(self.store, SimpleNamespace(), frozenset(), frozenset())
         relay._send_to_telegram = AsyncMock()
 
         await relay.handle_max_update({
@@ -235,11 +268,6 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_forwarded_photo_is_downloaded_from_original_message(self) -> None:
         telegram_endpoint = Endpoint("telegram", -202)
-        store = SimpleNamespace(
-            peer_for=lambda _endpoint: telegram_endpoint,
-            was_delivered=lambda *_args: False,
-            mark_delivered=lambda *_args: None,
-        )
         image = {
             "type": "image",
             "payload": {"url": "https://cdn.oneme.ru/photo.jpg"},
@@ -248,7 +276,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             get_message=AsyncMock(return_value={"body": {"attachments": [image]}}),
             download_media=AsyncMock(return_value=(b"photo-data", "image/jpeg")),
         )
-        relay = Relay(store, max_api, frozenset(), frozenset())
+        relay = Relay(self.store, max_api, frozenset(), frozenset())
         relay._send_max_file_to_telegram = AsyncMock()
 
         await relay.handle_max_update({
@@ -311,11 +339,6 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unavailable_forwarded_photo_does_not_fail_webhook(self) -> None:
         telegram_endpoint = Endpoint("telegram", -202)
-        store = SimpleNamespace(
-            peer_for=lambda _endpoint: telegram_endpoint,
-            was_delivered=lambda *_args: False,
-            mark_delivered=lambda *_args: None,
-        )
         request = httpx.Request(
             "GET", "https://platform-api2.max.ru/messages/source-photo"
         )
@@ -327,7 +350,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        relay = Relay(store, max_api, frozenset(), frozenset())
+        relay = Relay(self.store, max_api, frozenset(), frozenset())
         relay._send_to_telegram = AsyncMock()
 
         await relay.handle_max_update({
@@ -353,6 +376,120 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             telegram_endpoint,
             "[MAX: Alex]\n[Не удалось переслать вложения MAX: image]",
         )
+
+    async def test_failed_delivery_stays_queued_and_can_be_retried(self) -> None:
+        relay = Relay(self.store, SimpleNamespace(), frozenset(), frozenset())
+        relay._send_to_telegram = AsyncMock(side_effect=[RuntimeError("temporary error"), None])
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "message": {
+                "sender": {"user_id": 101, "first_name": "Alex"},
+                "recipient": {"chat_type": "group", "chat_id": 101},
+                "body": {"mid": "retry-message", "text": "keep me"},
+            },
+        })
+
+        queued = self.store.queued_deliveries()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["attempts"], 1)
+        self.assertIn("temporary error", queued[0]["last_error"])
+        item_id = queued[0]["id"]
+        self.store.connection.execute(
+            "UPDATE message_queue SET next_attempt_at = 0 WHERE id = ?", (item_id,)
+        )
+        self.store.connection.commit()
+
+        self.assertTrue(await relay._process_queue_item(item_id))
+        self.assertEqual(self.store.queued_deliveries(), [])
+        self.assertTrue(self.store.was_delivered("max", "retry-message"))
+
+    async def test_max_queue_commands_are_admin_only_and_delete_items(self) -> None:
+        item_id = self.store.enqueue_delivery(
+            "telegram",
+            "-202:78",
+            Endpoint("max", 101),
+            {"text": "stuck message", "media": [], "after_text": []},
+        )
+        relay = Relay(self.store, SimpleNamespace(), frozenset(), frozenset({101}))
+        relay._send_to_max = AsyncMock()
+
+        await relay._handle_max_command(
+            Endpoint("max", 101), {"user_id": 101}, "/queue", ""
+        )
+        self.assertIn(f"#{item_id}", relay._send_to_max.await_args.args[1])
+        await relay._handle_max_command(
+            Endpoint("max", 101), {"user_id": 101}, "/queue_delete", str(item_id)
+        )
+        self.assertIsNone(self.store.queue_item(item_id))
+
+        await relay._handle_max_command(
+            Endpoint("max", 101), {"user_id": 999}, "/queue", ""
+        )
+        self.assertEqual(
+            relay._send_to_max.await_args.args[1],
+            "Команда доступна только администраторам.",
+        )
+
+    async def test_telegram_to_max_failure_is_saved_in_queue(self) -> None:
+        request = httpx.Request("POST", "https://platform-api2.max.ru/messages")
+        response = httpx.Response(400, request=request, text='{"code":"bad_request"}')
+        max_api = SimpleNamespace(
+            send_text=AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    "Bad Request", request=request, response=response
+                )
+            )
+        )
+        relay = Relay(self.store, max_api, frozenset(), frozenset())
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=-202),
+            message_id=88,
+            from_user=SimpleNamespace(full_name="Tester"),
+            text="Do not lose me",
+            caption=None,
+            photo=(),
+            animation=None,
+            video=None,
+            audio=None,
+            voice=None,
+            video_note=None,
+            document=None,
+            sticker=None,
+        )
+
+        await relay.telegram_message(message, SimpleNamespace())
+
+        queued = self.store.queued_deliveries()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["source_platform"], "telegram")
+        self.assertEqual(queued[0]["destination_platform"], "max")
+        self.assertIn("bad_request", queued[0]["last_error"])
+
+    async def test_telegram_admin_can_list_and_delete_queue(self) -> None:
+        item_id = self.store.enqueue_delivery(
+            "max",
+            "stuck-max-message",
+            Endpoint("telegram", -202),
+            {"text": "stuck message", "media": [], "after_text": []},
+        )
+        relay = Relay(self.store, SimpleNamespace(), frozenset({7}), frozenset())
+        list_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=7),
+            reply=AsyncMock(),
+        )
+
+        await relay.telegram_queue(list_message)
+        self.assertIn(f"#{item_id}", list_message.reply.await_args.args[0])
+
+        delete_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=7),
+            text=f"/queue_delete {item_id}",
+            reply=AsyncMock(),
+        )
+        await relay.telegram_queue_delete(delete_message)
+        self.assertIsNone(self.store.queue_item(item_id))
+        self.assertEqual(delete_message.reply.await_args.args[0], "Элемент очереди удалён.")
 
 
 class MediaAndConfigTests(unittest.TestCase):

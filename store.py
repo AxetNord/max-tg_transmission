@@ -1,4 +1,5 @@
 import hashlib
+import json
 import secrets
 import sqlite3
 import time
@@ -43,9 +44,112 @@ class PairStore:
                 message_id TEXT NOT NULL,
                 PRIMARY KEY(platform, message_id)
             );
+            CREATE TABLE IF NOT EXISTS message_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_platform TEXT NOT NULL,
+                source_message_id TEXT NOT NULL,
+                destination_platform TEXT NOT NULL,
+                destination_id INTEGER NOT NULL,
+                destination_kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(source_platform, source_message_id)
+            );
             """
         )
         self.connection.commit()
+
+    def enqueue_delivery(
+        self,
+        source_platform: str,
+        source_message_id: str,
+        destination: Endpoint,
+        payload: dict[str, object],
+    ) -> int:
+        self.connection.execute(
+            """INSERT OR IGNORE INTO message_queue (
+                source_platform, source_message_id, destination_platform,
+                destination_id, destination_kind, payload, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                source_platform,
+                source_message_id,
+                destination.platform,
+                destination.endpoint_id,
+                destination.kind,
+                json.dumps(payload, ensure_ascii=False),
+                int(time.time()),
+            ),
+        )
+        row = self.connection.execute(
+            "SELECT id FROM message_queue WHERE source_platform = ? AND source_message_id = ?",
+            (source_platform, source_message_id),
+        ).fetchone()
+        self.connection.commit()
+        return int(row["id"])
+
+    def queue_item(self, item_id: int) -> dict[str, object] | None:
+        row = self.connection.execute(
+            "SELECT * FROM message_queue WHERE id = ?", (item_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item["payload"])
+        return item
+
+    def queued_deliveries(self, limit: int = 20) -> list[dict[str, object]]:
+        rows = self.connection.execute(
+            "SELECT * FROM message_queue ORDER BY created_at, id LIMIT ?", (limit,)
+        ).fetchall()
+        items: list[dict[str, object]] = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"])
+            items.append(item)
+        return items
+
+    def due_queue_item_ids(self, limit: int = 20) -> list[int]:
+        rows = self.connection.execute(
+            "SELECT id FROM message_queue WHERE next_attempt_at <= ? ORDER BY created_at, id LIMIT ?",
+            (int(time.time()), limit),
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+    def record_queue_failure(self, item_id: int, error: str, delay: int) -> None:
+        self.connection.execute(
+            """UPDATE message_queue SET attempts = attempts + 1,
+                next_attempt_at = ?, last_error = ? WHERE id = ?""",
+            (int(time.time()) + delay, error[:1000], item_id),
+        )
+        self.connection.commit()
+
+    def complete_queue_item(self, item_id: int) -> bool:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                "SELECT source_platform, source_message_id FROM message_queue WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            if row is None:
+                self.connection.rollback()
+                return False
+            self.connection.execute(
+                "INSERT OR IGNORE INTO delivered_messages VALUES (?, ?)",
+                (row["source_platform"], row["source_message_id"]),
+            )
+            self.connection.execute("DELETE FROM message_queue WHERE id = ?", (item_id,))
+            self.connection.commit()
+            return True
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    def delete_queue_item(self, item_id: int) -> bool:
+        return self.complete_queue_item(item_id)
 
     def create_token(self, endpoint: Endpoint) -> str:
         self.connection.execute("DELETE FROM pairing_tokens WHERE expires_at <= ?", (int(time.time()),))

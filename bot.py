@@ -1,8 +1,12 @@
 import asyncio
+import base64
+import hashlib
+import json
 import logging
 import mimetypes
 import os
 import re
+import time
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
@@ -168,6 +172,7 @@ class Relay:
         self.max_api = max_api
         self.telegram_admin_ids = telegram_admin_ids
         self.max_admin_ids = max_admin_ids
+        self._queue_lock = asyncio.Lock()
 
     def install_telegram_handlers(self, dispatcher: Dispatcher) -> None:
         dispatcher.message.register(self.telegram_help, Command("start", "help"))
@@ -176,6 +181,8 @@ class Relay:
         dispatcher.message.register(self.telegram_connect, Command("connect"))
         dispatcher.message.register(self.telegram_status, Command("status"))
         dispatcher.message.register(self.telegram_disconnect, Command("disconnect"))
+        dispatcher.message.register(self.telegram_queue, Command("queue"))
+        dispatcher.message.register(self.telegram_queue_delete, Command("queue_delete"))
         dispatcher.message.register(
             self.telegram_message,
             ~Command(re.compile(r".+"), ignore_mention=True),
@@ -188,6 +195,8 @@ class Relay:
             "/connect <токен> — связать этот чат с токеном из другого мессенджера\n"
             "/status — проверить связь\n"
             "/disconnect — отключить связь\n"
+            "/queue — очередь недоставленных сообщений (администратор)\n"
+            "/queue_delete <id> — удалить элемент очереди (администратор)\n"
             "/id — показать ваш ID для настройки администраторов"
         )
 
@@ -238,7 +247,27 @@ class Relay:
         removed = self.store.disconnect(endpoint)
         await message.reply("Связь отключена." if removed else "У этого чата нет связи.")
 
+    async def telegram_queue(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
+            return
+        await message.reply(self._format_queue())
+
+    async def telegram_queue_delete(self, message: Message) -> None:
+        if not self._telegram_is_admin(message):
+            await self._admin_denied(message)
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) != 2 or not parts[1].isdigit():
+            await message.reply("Использование: /queue_delete <id>")
+            return
+        deleted = self.store.delete_queue_item(int(parts[1]))
+        await message.reply("Элемент очереди удалён." if deleted else "Элемент очереди не найден.")
+
     async def telegram_message(self, message: Message, bot: Bot) -> None:
+        source_message_id = f"{message.chat.id}:{message.message_id}"
+        if self.store.was_delivered("telegram", source_message_id):
+            return
         endpoint = self._telegram_endpoint(message)
         peer = self.store.peer_for(endpoint)
         if peer is None:
@@ -261,7 +290,9 @@ class Relay:
             if len(data) > MAX_FILE_SIZE:
                 await message.reply("Файл больше лимита пересылки (20 MiB) и не был отправлен.")
                 return
-            await self._send_to_max(
+            await self._enqueue_delivery(
+                "telegram",
+                source_message_id,
                 peer,
                 relay_text,
                 [{
@@ -277,7 +308,7 @@ class Relay:
             if not content:
                 return
             relay_text = f"[Telegram: {sender}]\n{content}"
-        await self._send_to_max(peer, relay_text)
+        await self._enqueue_delivery("telegram", source_message_id, peer, relay_text)
 
     async def handle_max_update(self, payload: dict[str, Any]) -> None:
         if payload.get("update_type") != "message_created":
@@ -302,7 +333,11 @@ class Relay:
 
         body = message.get("body") or {}
         message_id = str(body.get("mid", ""))
-        if message_id and self.store.was_delivered("max", message_id):
+        source_message_id = message_id or str(message.get("mid") or "")
+        if not source_message_id:
+            encoded_update = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            source_message_id = hashlib.sha256(encoded_update.encode()).hexdigest()
+        if self.store.was_delivered("max", source_message_id):
             return
         message_link = message.get("link") or {}
         is_forwarded = isinstance(message_link, dict) and message_link.get("type") == "forward"
@@ -315,13 +350,14 @@ class Relay:
             command_name = ""
         if command_name == "/id":
             await self._send_to_max(endpoint, f"Ваш MAX ID: {sender.get('user_id', 'неизвестен')}")
-            if message_id:
-                self.store.mark_delivered("max", message_id)
+            self.store.mark_delivered("max", source_message_id)
             return
-        if command_name in {"/help", "/start", "/pair", "/connect", "/status", "/disconnect"}:
+        if command_name in {
+            "/help", "/start", "/pair", "/connect", "/status", "/disconnect",
+            "/queue", "/queue_delete",
+        }:
             await self._handle_max_command(endpoint, sender, command_name, command[1] if len(command) > 1 else "")
-            if message_id:
-                self.store.mark_delivered("max", message_id)
+            self.store.mark_delivered("max", source_message_id)
             return
         peer = self.store.peer_for(endpoint)
         if peer is None:
@@ -361,6 +397,7 @@ class Relay:
 
         transferred = 0
         sent_media = 0
+        media_to_deliver: list[dict[str, Any]] = []
         skipped: list[str] = []
         for index, item in enumerate(attachments):
             if not isinstance(item, dict):
@@ -402,28 +439,136 @@ class Relay:
                     if extension:
                         filename = f"{media_type}{extension}"
             transferred += len(content)
-            await self._send_max_file_to_telegram(
-                peer,
-                media_type,
-                filename,
-                mime_type,
-                content,
-                relay_text if sent_media == 0 else "",
-            )
+            media_to_deliver.append({
+                "type": media_type,
+                "filename": filename,
+                "content_type": mime_type,
+                "content": content,
+            })
             sent_media += 1
 
+        after_text: list[str] = []
         if skipped:
             suffix = ", ".join(skipped)
             notice = f"[Не удалось переслать вложения MAX: {suffix}]"
-            if sent_media:
-                await self._send_to_telegram(peer, notice)
+            if media_to_deliver:
+                after_text.append(notice)
             else:
                 relay_text = f"{relay_text}\n{notice}".strip()
-        if not media_attachments or (skipped and transferred == 0) or not attachments:
-            if relay_text:
-                await self._send_to_telegram(peer, relay_text)
-        if message_id:
-            self.store.mark_delivered("max", message_id)
+        if media_to_deliver or relay_text:
+            await self._enqueue_delivery(
+                "max", source_message_id, peer, relay_text, media_to_deliver, after_text
+            )
+
+    async def _enqueue_delivery(
+        self,
+        source_platform: str,
+        source_message_id: str,
+        destination: Endpoint,
+        text: str,
+        media: list[dict[str, Any]] | None = None,
+        after_text: list[str] | None = None,
+    ) -> int:
+        encoded_media = [
+            {
+                "type": item["type"],
+                "filename": item["filename"],
+                "content_type": item["content_type"],
+                "content": base64.b64encode(item["content"]).decode("ascii"),
+            }
+            for item in media or []
+        ]
+        item_id = self.store.enqueue_delivery(
+            source_platform,
+            source_message_id,
+            destination,
+            {"text": text, "media": encoded_media, "after_text": after_text or []},
+        )
+        await self._process_queue_item(item_id)
+        return item_id
+
+    async def _process_queue_item(self, item_id: int) -> bool:
+        async with self._queue_lock:
+            item = self.store.queue_item(item_id)
+            if item is None:
+                return True
+            if int(item["next_attempt_at"]) > int(time.time()):
+                return False
+            payload = item["payload"]
+            media = [
+                {
+                    **entry,
+                    "content": base64.b64decode(entry["content"]),
+                }
+                for entry in payload["media"]
+            ]
+            destination = Endpoint(
+                str(item["destination_platform"]),
+                int(item["destination_id"]),
+                str(item["destination_kind"]),
+            )
+            try:
+                if destination.platform == "max":
+                    await self._send_to_max(destination, payload["text"], media)
+                elif media:
+                    for index, entry in enumerate(media):
+                        await self._send_max_file_to_telegram(
+                            destination,
+                            entry["type"],
+                            entry["filename"],
+                            entry["content_type"],
+                            entry["content"],
+                            payload["text"] if index == 0 else "",
+                        )
+                elif payload["text"]:
+                    await self._send_to_telegram(destination, payload["text"])
+                for extra_text in payload["after_text"]:
+                    await self._send_to_telegram(destination, extra_text)
+            except Exception as error:
+                delay = min(3600, 5 * (2 ** min(int(item["attempts"]), 9)))
+                error_text = str(error)
+                if isinstance(error, httpx.HTTPStatusError) and error.response.text:
+                    error_text = f"{error_text}: {error.response.text}"
+                self.store.record_queue_failure(item_id, error_text, delay)
+                logger.exception("Queued delivery %s failed; retrying in %s seconds", item_id, delay)
+                return False
+            self.store.complete_queue_item(item_id)
+            logger.info("Queued delivery %s completed", item_id)
+            return True
+
+    async def run_queue_worker(self) -> None:
+        while True:
+            try:
+                for item_id in self.store.due_queue_item_ids():
+                    await self._process_queue_item(item_id)
+            except Exception:
+                logger.exception("Message queue worker failed")
+            await asyncio.sleep(5)
+
+    def _format_queue(self) -> str:
+        items = self.store.queued_deliveries(limit=8)
+        if not items:
+            return "Очередь сообщений пуста."
+        lines = [f"Очередь сообщений ({len(items)} показано):"]
+        for item in items:
+            payload = item["payload"]
+            preview = " ".join(str(payload.get("text") or "").split())[:100]
+            media_count = len(payload.get("media") or [])
+            if media_count:
+                preview = f"{preview} [{media_count} влож.]".strip()
+            line = (
+                f"#{item['id']} {item['source_platform']} → "
+                f"{item['destination_platform']}:{item['destination_id']} "
+                f"(попыток: {item['attempts']})"
+            )
+            if preview:
+                line += f"\n{preview}"
+            if item["last_error"]:
+                error = " ".join(str(item["last_error"]).split())[:140]
+                line += f"\nОшибка: {error}"
+            lines.append(line)
+        lines.append("Удалить: /queue_delete <id>")
+        return "\n\n".join(lines)[:MAX_TEXT_LIMIT]
 
     async def _handle_max_command(
         self, endpoint: Endpoint, sender: dict[str, Any], command: str, argument: str
@@ -440,6 +585,8 @@ class Relay:
                 "/connect <токен> — связать этот чат с токеном из Telegram\n"
                 "/status — проверить связь\n"
                 "/disconnect — отключить связь\n"
+                "/queue — очередь недоставленных сообщений (администратор)\n"
+                "/queue_delete <id> — удалить элемент очереди (администратор)\n"
                 "/id — показать ваш ID для настройки администраторов"
             )
         elif command == "/pair":
@@ -455,6 +602,16 @@ class Relay:
                 response = "Чаты связаны. Сообщения будут пересылаться в обе стороны."
         elif command == "/status":
             response = "Чат связан с Telegram." if self.store.peer_for(endpoint) else "Этот чат пока не связан."
+        elif command == "/queue":
+            response = self._format_queue()
+        elif command == "/queue_delete":
+            item_id = argument.strip()
+            if not item_id.isdigit():
+                response = "Использование: /queue_delete <id>"
+            elif self.store.delete_queue_item(int(item_id)):
+                response = "Элемент очереди удалён."
+            else:
+                response = "Элемент очереди не найден."
         else:
             removed = self.store.disconnect(endpoint)
             response = "Связь отключена." if removed else "У этого чата нет связи."
