@@ -489,10 +489,7 @@ class Relay:
                 "filename": filename,
                 "content_type": mime_type,
                 "content": content,
-                "video_note": media_type == "video" and (
-                    message.get("_relay_recovered_empty_update") is True
-                    or self._is_video_note(payload, video_details)
-                ),
+                "video_note": media_type == "video" and self._is_video_note(payload, video_details),
             })
             sent_media += 1
 
@@ -623,8 +620,7 @@ class Relay:
                 len(candidates),
             )
             return
-        recovered_message = dict(next(iter(candidates.values())))
-        recovered_message["_relay_recovered_empty_update"] = True
+        recovered_message = next(iter(candidates.values()))
         logger.info("Recovered one MAX video message by chat and timestamp")
         await self.handle_max_update({
             "update_type": "message_created",

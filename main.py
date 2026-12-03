@@ -1,6 +1,8 @@
 import asyncio
 import hmac
+import json
 import logging
+import os
 import re
 import traceback
 from contextlib import asynccontextmanager
@@ -48,6 +50,19 @@ for handler in logging.getLogger().handlers:
 
 logger = logging.getLogger(__name__)
 load_dotenv()
+
+
+def _redact_max_debug_payload(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]"
+            if any(part in str(key).lower() for part in ("token", "url", "secret", "authorization"))
+            else _redact_max_debug_payload(child)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_max_debug_payload(item) for item in value]
+    return value
 
 
 @asynccontextmanager
@@ -129,6 +144,11 @@ async def max_webhook(
         sorted(payload) if isinstance(payload, dict) else [],
         sorted(message) if isinstance(message, dict) else [],
     )
+    if os.getenv("MAX_LOG_RAW_WEBHOOK", "").lower() in {"1", "true", "yes"}:
+        logger.warning(
+            "MAX webhook payload debug: %s",
+            json.dumps(_redact_max_debug_payload(payload), ensure_ascii=False),
+        )
     if (
         isinstance(payload, dict)
         and payload.get("update_type") == "message_created"

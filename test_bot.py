@@ -16,12 +16,27 @@ from PIL import Image
 
 from bot import Relay, TelegramMedia, split_text, telegram_media
 from config import Settings
-from main import TelegramTokenRedactionFilter
+from main import TelegramTokenRedactionFilter, _redact_max_debug_payload
 from max_api import MAX_API_BASE, MaxAPI
 from store import Endpoint, PairStore
 
 
 class TelegramTokenRedactionTests(unittest.TestCase):
+    def test_max_debug_payload_redacts_tokens_and_urls(self) -> None:
+        redacted = _redact_max_debug_payload({
+            "message": {
+                "body": {"text": "circle"},
+                "token": "media-secret",
+                "download_url": "https://cdn.example/signed",
+            },
+            "secret": "webhook-secret",
+        })
+
+        self.assertEqual(redacted["message"]["body"]["text"], "circle")
+        self.assertEqual(redacted["message"]["token"], "[REDACTED]")
+        self.assertEqual(redacted["message"]["download_url"], "[REDACTED]")
+        self.assertEqual(redacted["secret"], "[REDACTED]")
+
     def test_redacts_token_from_http_request_log(self) -> None:
         token = "123456:secret_token"
         record = logging.LogRecord(
@@ -475,7 +490,7 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             "video/mp4",
             b"video-data",
             "[MAX: MAX user]",
-            True,
+            False,
         )
 
     async def test_empty_webhook_uses_timestamp_range_when_recent_list_misses_video(self) -> None:
