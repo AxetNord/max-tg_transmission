@@ -538,6 +538,7 @@ class Relay:
                     error,
                 )
                 continue
+            scanned: list[tuple[int, list[str], bool]] = []
             for message in messages:
                 message_sender = message.get("sender") or {}
                 if message_sender.get("is_bot"):
@@ -545,21 +546,32 @@ class Relay:
                 message_timestamp = message.get("timestamp")
                 if not isinstance(message_timestamp, (int, float)):
                     continue
-                if abs(int(message_timestamp) - event_timestamp) > 5000:
-                    continue
-                recipient = message.get("recipient") or {}
-                if recipient.get("chat_id") != endpoint.endpoint_id:
-                    continue
+                time_delta = abs(int(message_timestamp) - event_timestamp)
                 body = message.get("body") or {}
                 attachments = body.get("attachments") or []
-                if not any(
-                    isinstance(item, dict) and item.get("type") == "video"
+                attachment_types = [
+                    str(item.get("type", "unknown"))
                     for item in attachments
-                ):
+                    if isinstance(item, dict)
+                ]
+                is_video = "video" in attachment_types
+                scanned.append((time_delta, attachment_types, is_video))
+                if time_delta > 5000 or not is_video:
+                    continue
+                recipient = message.get("recipient") or {}
+                if str(recipient.get("chat_id")) != str(endpoint.endpoint_id):
                     continue
                 message_id = str(body.get("mid") or message.get("mid") or "")
                 if message_id:
                     candidates[(endpoint.endpoint_id, message_id)] = message
+            nearest = sorted(scanned, key=lambda item: item[0])[:3]
+            logger.info(
+                "MAX recovery scan: chat=%s messages=%s nearest=%s video_within_5s=%s",
+                endpoint.endpoint_id,
+                len(messages),
+                nearest,
+                sum(1 for delta, _types, is_video in scanned if delta <= 5000 and is_video),
+            )
 
         if len(candidates) != 1:
             logger.warning(
