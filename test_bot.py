@@ -478,6 +478,54 @@ class MaxForwardedMessageTests(unittest.IsolatedAsyncioTestCase):
             True,
         )
 
+    async def test_empty_webhook_uses_timestamp_range_when_recent_list_misses_video(self) -> None:
+        timestamp = 1_700_000_000_000
+        recovered_message = {
+            "timestamp": timestamp,
+            "sender": {"user_id": 303, "first_name": "MAX user"},
+            "recipient": {"chat_id": 101, "chat_type": "chat"},
+            "body": {
+                "mid": "circle-range-1",
+                "attachments": [{
+                    "type": "video",
+                    "payload": {"token": "video-token"},
+                }],
+            },
+        }
+
+        async def list_messages(
+            chat_id: int,
+            count: int,
+            from_timestamp: int | None = None,
+            to_timestamp: int | None = None,
+        ) -> list[dict[str, Any]]:
+            if from_timestamp is None:
+                return []
+            self.assertEqual(chat_id, 101)
+            self.assertEqual(from_timestamp, timestamp - 5000)
+            self.assertEqual(to_timestamp, timestamp + 5000)
+            return [recovered_message]
+
+        max_api = SimpleNamespace(
+            get_messages=AsyncMock(side_effect=list_messages),
+            get_video_details=AsyncMock(return_value={
+                "urls": {"mp4_480": "https://cdn.oneme.ru/circle.mp4"},
+                "thumbnail": {"width": 240, "height": 240, "duration": 30},
+            }),
+            video_url_from_details=MaxAPI.video_url_from_details,
+            download_media=AsyncMock(return_value=(b"video-data", "video/mp4")),
+        )
+        relay = Relay(self.store, max_api, frozenset(), frozenset())
+        relay._send_max_file_to_telegram = AsyncMock()
+
+        await relay.handle_max_update({
+            "update_type": "message_created",
+            "timestamp": timestamp,
+        })
+
+        self.assertEqual(max_api.get_messages.await_count, 2)
+        relay._send_max_file_to_telegram.assert_awaited_once()
+
     async def test_failed_delivery_stays_queued_and_can_be_retried(self) -> None:
         relay = Relay(self.store, SimpleNamespace(), frozenset(), frozenset())
         relay._send_to_telegram = AsyncMock(side_effect=[RuntimeError("temporary error"), None])

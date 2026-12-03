@@ -139,9 +139,20 @@ class MaxAPI:
             raise RuntimeError("MAX message API returned an invalid message")
         return message
 
-    async def get_messages(self, chat_id: int, count: int = 100) -> list[dict[str, object]]:
+    async def get_messages(
+        self,
+        chat_id: int,
+        count: int = 100,
+        from_timestamp: int | None = None,
+        to_timestamp: int | None = None,
+    ) -> list[dict[str, object]]:
+        params: dict[str, int] = {"chat_id": chat_id, "count": count}
+        if from_timestamp is not None:
+            params["from"] = from_timestamp
+        if to_timestamp is not None:
+            params["to"] = to_timestamp
         response = await self.client.get(
-            "/messages", params={"chat_id": chat_id, "count": count}
+            "/messages", params=params
         )
         response.raise_for_status()
         result = response.json()

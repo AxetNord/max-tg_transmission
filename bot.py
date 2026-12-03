@@ -574,6 +574,50 @@ class Relay:
             )
 
         if len(candidates) != 1:
+            candidates.clear()
+            for endpoint in endpoints:
+                try:
+                    messages = await self.max_api.get_messages(
+                        endpoint.endpoint_id,
+                        count=100,
+                        from_timestamp=event_timestamp - 5000,
+                        to_timestamp=event_timestamp + 5000,
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Could not query MAX chat %s by event time: %s",
+                        endpoint.endpoint_id,
+                        error,
+                    )
+                    continue
+                for message in messages:
+                    message_sender = message.get("sender") or {}
+                    message_timestamp = message.get("timestamp")
+                    if message_sender.get("is_bot") or not isinstance(message_timestamp, (int, float)):
+                        continue
+                    if abs(int(message_timestamp) - event_timestamp) > 5000:
+                        continue
+                    recipient = message.get("recipient") or {}
+                    if str(recipient.get("chat_id")) != str(endpoint.endpoint_id):
+                        continue
+                    body = message.get("body") or {}
+                    attachments = body.get("attachments") or []
+                    if not any(
+                        isinstance(item, dict) and item.get("type") == "video"
+                        for item in attachments
+                    ):
+                        continue
+                    message_id = str(body.get("mid") or message.get("mid") or "")
+                    if message_id:
+                        candidates[(endpoint.endpoint_id, message_id)] = message
+                logger.info(
+                    "MAX timestamp recovery scan: chat=%s messages=%s candidates=%s",
+                    endpoint.endpoint_id,
+                    len(messages),
+                    sum(1 for chat_id, _ in candidates if chat_id == endpoint.endpoint_id),
+                )
+
+        if len(candidates) != 1:
             logger.warning(
                 "Could not uniquely recover empty MAX message_created update: %s video candidates",
                 len(candidates),
