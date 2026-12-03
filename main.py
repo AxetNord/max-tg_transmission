@@ -129,5 +129,13 @@ async def max_webhook(
         sorted(payload) if isinstance(payload, dict) else [],
         sorted(message) if isinstance(message, dict) else [],
     )
+    if (
+        isinstance(payload, dict)
+        and payload.get("update_type") == "message_created"
+        and not isinstance(message, dict)
+    ):
+        logger.warning(
+            "MAX message_created update has no message object; check bot read_all_messages permission"
+        )
     await request.app.state.relay.handle_max_update(payload)
     return {"status": "ok"}
